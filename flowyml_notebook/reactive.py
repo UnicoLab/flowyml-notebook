@@ -6,9 +6,14 @@ When a cell is modified, identifies all downstream cells that need re-execution.
 """
 
 import ast
+import builtins
+import heapq
 import logging
+import symtable
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -34,318 +39,226 @@ class CellDependency:
     upstream: set[str] = field(default_factory=set)  # Cell IDs this depends on
     downstream: set[str] = field(default_factory=set)  # Cell IDs that depend on this
     state: CellState = CellState.IDLE
+    input_producers: dict[str, str] = field(default_factory=dict)
+    imports: list[str] = field(default_factory=list)
+    functions_defined: list[str] = field(default_factory=list)
+    classes_defined: list[str] = field(default_factory=list)
 
 
-# Known mutating methods on common types (list, dict, set, DataFrame, etc.)
-_MUTATING_METHODS = frozenset(
-    {
-        # Python builtins (list, dict, set)
-        "append",
-        "extend",
-        "insert",
-        "pop",
-        "remove",
-        "update",
-        "clear",
-        "sort",
-        "reverse",
-        "add",
-        "discard",
-        # Pandas DataFrame / Series
-        "drop",
-        "fillna",
-        "sort_values",
-        "sort_index",
-        "rename",
-        "reset_index",
-        "set_index",
-        "replace",
-        "clip",
-        "interpolate",
-        "dropna",
-        "assign",
-        "eval",
-        "query",  # return new unless inplace=True
-        # NumPy in-place
-        "fill",
-        "resize",
-        "put",
-        "itemset",
-    }
-)
+# Common operations that write back into the object held in the notebook namespace.
+_MUTATORS = {
+    "append",
+    "extend",
+    "insert",
+    "pop",
+    "remove",
+    "update",
+    "clear",
+    "sort",
+    "reverse",
+    "add",
+    "discard",
+    "fill",
+    "resize",
+    "put",
+    "itemset",
+}
+_INPLACE_METHODS = {
+    "drop",
+    "fillna",
+    "sort_values",
+    "sort_index",
+    "rename",
+    "reset_index",
+    "set_index",
+    "replace",
+    "clip",
+    "interpolate",
+    "dropna",
+    "eval",
+    "query",
+}
+_BUILTINS = set(dir(builtins)) | {"__name__", "__file__", "__doc__"}
 
 
 class _NameExtractor(ast.NodeVisitor):
-    """AST visitor that extracts read/write variable names from Python code.
+    """Collect module bindings in evaluation order. Inner scopes keep their local names."""
 
-    Enhanced to detect:
-    - Direct assignments: x = ...
-    - Subscript mutations: df['col'] = ...
-    - Attribute mutations: obj.attr = ...
-    - Augmented assignments: x += ...
-    - Mutating method calls: lst.append(...), df.drop(..., inplace=True)
-    - Order-aware read/write for self-referencing: df = df.dropna()
-    """
+    def __init__(self, dep: CellDependency):
+        self.dep = dep
+        self.local_names: set[str] = set()
+        self.has_nested_scopes = False
 
-    def __init__(self):
-        self.reads: set[str] = set()
-        self.writes: set[str] = set()
-        self.mutations: set[str] = set()  # Variables mutated in-place
-        self._in_target = False
-        # Position tracking for order-aware analysis: {name: (line, col)}
-        self.read_positions: dict[str, tuple[int, int]] = {}  # first read position
-        self.write_positions: dict[str, tuple[int, int]] = {}  # first write position
+    def read(self, name):
+        if name not in self.dep.writes and name not in self.local_names:
+            self.dep.reads.add(name)
 
-    def _record_read(self, name: str, node: ast.AST) -> None:
-        """Record a read and its position (first occurrence only)."""
-        self.reads.add(name)
-        if name not in self.read_positions:
-            self.read_positions[name] = (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            self.read(node.id)
+        elif node.id not in self.local_names:
+            self.dep.writes.add(node.id)
 
-    def _record_write(self, name: str, node: ast.AST) -> None:
-        """Record a write and its position (first occurrence only)."""
-        self.writes.add(name)
-        if name not in self.write_positions:
-            self.write_positions[name] = (
-                getattr(node, "lineno", 0),
-                getattr(node, "col_offset", 0),
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.dep.writes.add(alias.asname or alias.name.split(".")[0])
+            self.dep.imports.append(alias.name)
+
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            self.dep.imports.append(
+                "." * node.level + (node.module + "." if node.module else "") + alias.name
             )
+            if alias.name != "*" and node.module != "__future__":
+                self.dep.writes.add(alias.asname or alias.name)
 
-    def visit_Name(self, node: ast.Name) -> None:  # noqa: N802
-        if isinstance(node.ctx, (ast.Store, ast.Del)):
-            self._record_write(node.id, node)
-        elif isinstance(node.ctx, ast.Load):
-            self._record_read(node.id, node)
-        self.generic_visit(node)
+    def visit_FunctionDef(self, node):
+        self.has_nested_scopes = True
+        for expression in node.decorator_list:
+            self.visit(expression)
+        self.visit(node.args)
+        if node.returns:
+            self.visit(node.returns)
+        self.dep.functions_defined.append(node.name)
+        self.dep.writes.add(node.name)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
-        self._record_write(node.name, node)
-        for decorator in node.decorator_list:
-            self.visit(decorator)
-        for default in node.args.defaults:
-            self.visit(default)
-        for child in node.body:
-            self.visit(child)
+    visit_AsyncFunctionDef = visit_FunctionDef
 
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:  # noqa: N802
-        self.visit_FunctionDef(node)  # type: ignore[arg-type]
+    def visit_Lambda(self, node):
+        self.has_nested_scopes = True
+        self.visit(node.args)
 
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
-        self._record_write(node.name, node)
-        for base in node.bases:
-            self.visit(base)
-        for child in node.body:
-            self.visit(child)
+    def visit_ClassDef(self, node):
+        self.has_nested_scopes = True
+        for expression in [*node.decorator_list, *node.bases, *node.keywords]:
+            self.visit(expression)
+        self.dep.classes_defined.append(node.name)
+        self.dep.writes.add(node.name)
 
-    def visit_Import(self, node: ast.Import) -> None:  # noqa: N802
-        for alias in node.names:
-            name = alias.asname if alias.asname else alias.name.split(".")[0]
-            self._record_write(name, node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:  # noqa: N802
-        for alias in node.names:
-            if alias.name == "*":
-                continue
-            name = alias.asname if alias.asname else alias.name
-            self._record_write(name, node)
-
-    def visit_For(self, node: ast.For) -> None:  # noqa: N802
-        self._extract_target_names(node.target)
-        self.visit(node.iter)
-        for child in node.body:
-            self.visit(child)
-        for child in node.orelse:
-            self.visit(child)
-
-    def visit_With(self, node: ast.With) -> None:  # noqa: N802
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars:
-                self._extract_target_names(item.optional_vars)
-        for child in node.body:
-            self.visit(child)
-
-    def visit_Assign(self, node: ast.Assign) -> None:  # noqa: N802
-        """Track subscript and attribute assignments as mutations.
-
-        e.g. df['new_col'] = values  →  marks 'df' as mutated (write)
-             obj.attr = value        →  marks 'obj' as mutated (write)
-        """
-        for target in node.targets:
-            base = self._get_base_name(target)
-            if base and isinstance(target, (ast.Subscript, ast.Attribute)):
-                self.mutations.add(base)
-                self._record_read(base, target)  # also a read (we access then mutate)
-            else:
-                self._extract_target_names(target)
-        self.visit(node.value)
-
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:  # noqa: N802
-        """Track augmented assignments: x += ... marks x as both read and write."""
-        base = self._get_base_name(node.target)
-        if base:
-            self._record_read(base, node)
-            self.mutations.add(base)
-        self.visit(node.value)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:  # noqa: N802
-        """Handle annotated assignments: x: int = ..."""
-        if node.target:
-            self._extract_target_names(node.target)
-        if node.value:
+    def visit_ListComp(self, node):
+        previous = self.local_names.copy()
+        for generator in node.generators:
+            self.visit(generator.iter)
+            self.local_names.update(
+                n.id for n in ast.walk(generator.target) if isinstance(n, ast.Name)
+            )
+            for condition in generator.ifs:
+                self.visit(condition)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
             self.visit(node.value)
+        else:
+            self.visit(node.elt)
+        self.local_names = previous
 
-    def visit_Delete(self, node: ast.Delete) -> None:  # noqa: N802
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
+    @staticmethod
+    def base_name(target):
+        while isinstance(target, (ast.Attribute, ast.Subscript)):
+            target = target.value
+        return target.id if isinstance(target, ast.Name) else None
+
+    def store(self, target):
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for child in target.elts:
+                self.store(child)
+        elif isinstance(target, ast.Starred):
+            self.store(target.value)
+        else:
+            self.visit(target)  # Includes the index and base of a subscript store.
+            name = self.base_name(target)
+            if name is not None and name not in self.local_names:
+                self.dep.writes.add(name)
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
         for target in node.targets:
-            base = self._get_base_name(target)
-            if base:
-                self.mutations.add(base)
+            self.store(target)
 
-    def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
-        """Detect mutating method calls.
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        self.store(node.target)
 
-        e.g. lst.append(x)             → marks 'lst' as mutated
-             df.drop('col', inplace=True) → marks 'df' as mutated
-        """
-        if isinstance(node.func, ast.Attribute):
-            method_name = node.func.attr
-            base = self._get_base_name(node.func.value)
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit(node.value)
+            self.store(node.target)
+        self.visit(node.annotation)
 
-            if base and method_name in _MUTATING_METHODS:
-                # Check for inplace=True for pandas-style methods
-                has_inplace = any(
-                    isinstance(kw.arg, str)
-                    and kw.arg == "inplace"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                    for kw in node.keywords
-                )
-                # For known always-mutating methods (list.append, etc.) or inplace=True
-                always_mutating = method_name in {
-                    "append",
-                    "extend",
-                    "insert",
-                    "pop",
-                    "remove",
-                    "update",
-                    "clear",
-                    "sort",
-                    "reverse",
-                    "add",
-                    "discard",
-                    "fill",
-                    "resize",
-                    "put",
-                    "itemset",
-                }
-                if always_mutating or has_inplace:
-                    self.mutations.add(base)
-                    self._record_read(base, node)
+    def visit_AugAssign(self, node):
+        name = self.base_name(node.target)
+        if name is not None:
+            self.read(name)
+        self.visit(node.value)
+        self.store(node.target)
 
-        # Visit all children (arguments, etc.)
+    def visit_Delete(self, node):
+        for target in node.targets:
+            name = self.base_name(target)
+            if name is not None:
+                self.read(name)
+            self.store(target)
+
+    def visit_Call(self, node):
         self.generic_visit(node)
-
-    def _get_base_name(self, node: ast.AST) -> str | None:
-        """Extract the root variable name from a chain of attribute/subscript access.
-
-        e.g. df['col']  → 'df'
-             obj.attr   → 'obj'
-             a.b.c      → 'a'
-        """
-        if isinstance(node, ast.Name):
-            return node.id
-        elif isinstance(node, (ast.Attribute, ast.Subscript)):
-            return self._get_base_name(
-                node.value if isinstance(node, (ast.Attribute, ast.Subscript)) else node
+        if isinstance(node.func, ast.Attribute):
+            method = node.func.attr
+            inplace = any(
+                kw.arg == "inplace"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in node.keywords
             )
-        return None
+            if method in _MUTATORS or (inplace and method in _INPLACE_METHODS):
+                name = self.base_name(node.func.value)
+                if name is not None and name not in self.local_names:
+                    self.dep.writes.add(name)
 
-    def _extract_target_names(self, node: ast.AST) -> None:
-        """Extract variable names from assignment targets."""
-        if isinstance(node, ast.Name):
-            self._record_write(node.id, node)
-        elif isinstance(node, (ast.Tuple, ast.List)):
-            for elt in node.elts:
-                self._extract_target_names(elt)
-        elif isinstance(node, ast.Starred):
-            self._extract_target_names(node.value)
-        elif isinstance(node, (ast.Subscript, ast.Attribute)):
-            base = self._get_base_name(node)
-            if base:
-                self.mutations.add(base)
-                self._record_read(base, node)
+    def visit_For(self, node):
+        self.visit(node.iter)
+        self.store(node.target)
+        for child in node.body + node.orelse:
+            self.visit(child)
+
+    visit_AsyncFor = visit_For
+
+    def visit_ExceptHandler(self, node):
+        if node.type:
+            self.visit(node.type)
+        if node.name:
+            self.dep.writes.add(node.name)
+        for child in node.body:
+            self.visit(child)
+
+
+def analyze_cell(cell_id: str, source: str) -> CellDependency:
+    """Identify notebook variables and declarations without executing the cell."""
+    dep = CellDependency(cell_id)
+    try:
+        tree = ast.parse(source)
+        visitor = _NameExtractor(dep)
+        visitor.visit(tree)
+        if visitor.has_nested_scopes:
+            # The compiler distinguishes globals used by functions/methods from parameters,
+            # local assignments, and closure variables. Only globals link notebook cells.
+            scopes = list(symtable.symtable(source, "<cell>", "exec").get_children())
+            while scopes:
+                scope = scopes.pop()
+                for symbol in scope.get_symbols():
+                    if symbol.is_global() and symbol.is_referenced():
+                        visitor.read(symbol.get_name())
+                scopes.extend(scope.get_children())
+    except (SyntaxError, ValueError):
+        return CellDependency(cell_id)
+    dep.reads -= _BUILTINS
+    return dep
 
 
 def analyze_cell_dependencies(source: str) -> tuple[set[str], set[str]]:
-    """Analyze a cell's source code to determine which variables it reads and writes.
-
-    Uses order-aware analysis: if a cell has `df = df.dropna()`, 'df' is both
-    a read (dependency on upstream) AND a write (produces new value). This is
-    critical for reactive propagation — the cell depends on whoever defined 'df'
-    upstream, and downstream cells depend on this cell's new 'df'.
-
-    However, if a cell has `x = 1; y = x + 1`, then 'x' is NOT an upstream
-    dependency because 'x' is defined before it is read.
-
-    Args:
-        source: Python source code of the cell.
-
-    Returns:
-        Tuple of (reads, writes) sets of variable names.
-    """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        logger.debug("Failed to parse cell source for dependency analysis")
-        return set(), set()
-
-    extractor = _NameExtractor()
-    extractor.visit(tree)
-
-    # Combine explicit writes with mutations (in-place modifications count as writes)
-    all_writes = extractor.writes | extractor.mutations
-
-    # Order-aware read/write analysis using position tracking:
-    # A variable is a TRUE upstream read dependency only if:
-    #   1. It's only read (never written) in this cell, OR
-    #   2. It's read BEFORE its first write (on an earlier statement/line)
-    #   3. It's read and written on the SAME line (e.g. df = df.dropna())
-    #      — in Python the RHS is always evaluated before the LHS store
-    # A variable is NOT an upstream dependency if:
-    #   - It's written on an earlier line than it is first read (e.g. x = 1\ny = x + 1)
-    true_reads = set()
-    for name in extractor.reads:
-        if name not in extractor.writes and name not in extractor.mutations:
-            # Only read, never written — always a dependency
-            true_reads.add(name)
-        else:
-            # Both read and written — check order using LINE numbers only.
-            # Column offsets are misleading for same-line assignments because
-            # Python evaluates the RHS before storing to the LHS target.
-            read_line = extractor.read_positions.get(name, (0, 0))[0]
-            write_line = extractor.write_positions.get(name, (float("inf"), 0))[0]
-            # For mutations (augmented assign, in-place), they are always dependencies
-            # because the mutation reads from the current value
-            if name in extractor.mutations:
-                true_reads.add(name)
-            elif read_line <= write_line:
-                # Read occurs on the same line or before write — upstream dependency
-                # Same line: df = df.dropna() → RHS evaluated first → dependency
-                # Earlier line: read before any write → dependency
-                true_reads.add(name)
-            # else: write occurs on an earlier line — NOT an upstream dependency
-
-    # Filter out Python builtins and common imports.
-    # Use `import builtins` instead of `__builtins__` to avoid context-dependent
-    # behavior: in __main__, __builtins__ is a dict and dir() returns dict methods
-    # like 'values', 'keys', 'items' — incorrectly filtering user variables.
-    import builtins as _builtins_mod
-
-    _BUILTINS = set(dir(_builtins_mod))
-    true_reads -= _BUILTINS
-    true_reads -= {"__name__", "__file__", "__doc__"}
-
-    return true_reads, all_writes
+    """Return external variable reads and module-level writes in a Python cell."""
+    dep = analyze_cell("", source)
+    return dep.reads, dep.writes
 
 
 class ReactiveGraph:
@@ -358,121 +271,127 @@ class ReactiveGraph:
 
     def __init__(self):
         self._cells: dict[str, CellDependency] = {}
-        self._var_producers: dict[str, str] = {}  # var_name -> cell_id that writes it
+        self._var_producers: dict[str, str] = {}
+        self._before_overwrite: dict[str, set[str]] = {}
+
+    @classmethod
+    def from_cells(cls, cells: Iterable[tuple[str, str]]) -> "ReactiveGraph":
+        """Build the graph once from cells in document order."""
+        graph = cls()
+        graph._cells = {cid: analyze_cell(cid, source) for cid, source in cells}
+        graph._rebuild_edges()
+        return graph
 
     @property
     def cells(self) -> dict[str, CellDependency]:
-        """Get all cell dependencies."""
         return dict(self._cells)
 
     def update_cell(self, cell_id: str, source: str) -> set[str]:
-        """Update dependency info for a cell and return IDs of stale downstream cells.
-
-        Args:
-            cell_id: Unique cell identifier.
-            source: Python source code of the cell.
-
-        Returns:
-            Set of cell IDs that are now stale and need re-execution.
-        """
-        reads, writes = analyze_cell_dependencies(source)
-
-        # Remove old producer mappings for this cell
+        """Invalidate consumers of both removed and newly supplied variables."""
+        previous = self._find_downstream(cell_id)
+        edited = analyze_cell(cell_id, source)
         if cell_id in self._cells:
-            old_writes = self._cells[cell_id].writes
-            for var in old_writes:
-                if self._var_producers.get(var) == cell_id:
-                    del self._var_producers[var]
-
-        # Create/update cell dependency info
-        dep = CellDependency(cell_id=cell_id, reads=reads, writes=writes)
-        self._cells[cell_id] = dep
-
-        # Register as producer for written variables
-        for var in writes:
-            self._var_producers[var] = cell_id
-
-        # Rebuild edges for ALL cells (since variable bindings may have changed)
+            edited.state = CellState.STALE
+        self._cells[cell_id] = edited
         self._rebuild_edges()
-
-        # Find all downstream cells that are now stale
-        stale = self._find_downstream(cell_id)
-        for stale_id in stale:
-            if stale_id in self._cells:
-                self._cells[stale_id].state = CellState.STALE
-
-        return stale
+        return self._mark_stale(previous | self._find_downstream(cell_id))
 
     def remove_cell(self, cell_id: str) -> set[str]:
-        """Remove a cell from the graph.
-
-        Args:
-            cell_id: Cell to remove.
-
-        Returns:
-            Set of cell IDs that are now stale.
-        """
         if cell_id not in self._cells:
             return set()
-
         stale = self._find_downstream(cell_id)
-
-        # Remove producer mappings
-        for var in self._cells[cell_id].writes:
-            if self._var_producers.get(var) == cell_id:
-                del self._var_producers[var]
-
         del self._cells[cell_id]
         self._rebuild_edges()
+        return self._mark_stale(stale)
 
-        return stale
+    def reorder(self, cell_ids: Iterable[str]) -> set[str]:
+        """Rebind reads when cells move. Keep execution state for unaffected cells."""
+        old = {cid: dep.input_producers for cid, dep in self._cells.items()}
+        self._cells = {cid: self._cells[cid] for cid in cell_ids if cid in self._cells}
+        self._rebuild_edges()
+        changed = {cid for cid, dep in self._cells.items() if old[cid] != dep.input_producers}
+        stale = set(changed)
+        for cid in changed:
+            stale.update(self._find_downstream(cid))
+        return self._mark_stale(stale)
+
+    def mark_downstream_stale(self, cell_id: str) -> set[str]:
+        return self._mark_stale(self._find_downstream(cell_id))
+
+    def _mark_stale(self, cells: set[str]) -> set[str]:
+        for cid in cells:
+            self._cells[cid].state = CellState.STALE
+        return cells
 
     def get_execution_order(self, cell_ids: set[str] | None = None) -> list[str]:
-        """Get topological execution order for a set of cells.
-
-        Args:
-            cell_ids: Cells to order. If None, orders all cells.
-
-        Returns:
-            List of cell IDs in dependency-safe execution order.
-        """
-        target_ids = cell_ids or set(self._cells.keys())
-
-        # Kahn's algorithm for topological sort
-        in_degree: dict[str, int] = {cid: 0 for cid in target_ids}
-        for cid in target_ids:
-            if cid in self._cells:
-                for upstream_id in self._cells[cid].upstream:
-                    if upstream_id in target_ids:
-                        in_degree[cid] = in_degree.get(cid, 0) + 1
-
-        queue: list[str] = [cid for cid, deg in in_degree.items() if deg == 0]
-        result: list[str] = []
-
-        while queue:
-            # Sort for deterministic ordering
-            queue.sort()
-            cell_id = queue.pop(0)
-            result.append(cell_id)
-
-            if cell_id in self._cells:
-                for downstream_id in self._cells[cell_id].downstream:
-                    if downstream_id in in_degree:
-                        in_degree[downstream_id] -= 1
-                        if in_degree[downstream_id] == 0:
-                            queue.append(downstream_id)
-
-        # Handle cycles: add remaining cells at the end
-        remaining = target_ids - set(result)
-        if remaining:
-            logger.warning(f"Circular dependency detected involving cells: {remaining}")
-            result.extend(sorted(remaining))
-
-        return result
+        """Order dependencies first, using document order to break ties."""
+        targets = [cid for cid in self._cells if cell_ids is None or cid in cell_ids]
+        position = {cid: index for index, cid in enumerate(targets)}
+        children: dict[str, list[str]] = defaultdict(list)
+        counts = {}
+        for cid in targets:
+            parents = (
+                self._cells[cid].upstream | self._before_overwrite.get(cid, set())
+            ) & position.keys()
+            counts[cid] = len(parents)
+            for parent in parents:
+                children[parent].append(cid)
+        ready = [index for index, cid in enumerate(targets) if counts[cid] == 0]
+        heapq.heapify(ready)
+        ordered = []
+        while ready:
+            cid = targets[heapq.heappop(ready)]
+            ordered.append(cid)
+            for child in children[cid]:
+                counts[child] -= 1
+                if counts[child] == 0:
+                    heapq.heappush(ready, position[child])
+        if len(ordered) < len(targets):
+            remaining = [cid for cid in targets if counts[cid]]
+            logger.warning("Circular dependency involving cells: %s", remaining)
+            ordered.extend(remaining)
+        return ordered
 
     def get_stale_cells(self) -> set[str]:
         """Get all cells currently marked as stale."""
         return {cid for cid, dep in self._cells.items() if dep.state == CellState.STALE}
+
+    def get_reactive_order(self, targets: set[str], live_writers: dict[str, str]) -> list[str]:
+        """Include producers whose value is missing or has since been overwritten in the kernel."""
+        if not targets:
+            return []
+        order = self.get_execution_order()
+        required = set(targets)
+        while True:
+            # Pull in missing inputs transitively, even on a freshly started kernel.
+            for cid in reversed(order):
+                if cid in required:
+                    required.update(
+                        source
+                        for name, source in self._cells[cid].input_producers.items()
+                        if live_writers.get(name) != source
+                        or self._cells[source].state == CellState.STALE
+                    )
+
+            # Replaying an earlier assignment can itself overwrite an otherwise available input.
+            live = live_writers.copy()
+            missing = set()
+            for cid in order:
+                if cid in required:
+                    dep = self._cells[cid]
+                    missing.update(
+                        source
+                        for name, source in dep.input_producers.items()
+                        if live.get(name) != source
+                    )
+                    live.update(dict.fromkeys(dep.writes, cid))
+            if missing <= required:
+                return [cid for cid in order if cid in required]
+            required.update(missing)
+
+    def get_writes(self, cell_id: str) -> set[str]:
+        dep = self._cells.get(cell_id)
+        return set(dep.writes) if dep else set()
 
     def get_cell_state(self, cell_id: str) -> CellState:
         """Get the current state of a cell."""
@@ -498,34 +417,52 @@ class ReactiveGraph:
         return set()
 
     def _rebuild_edges(self) -> None:
-        """Rebuild all upstream/downstream edges based on current variable mappings."""
-        # Clear all edges
-        for dep in self._cells.values():
+        """Bind each read to the preceding writer, or a later initializer for forward references."""
+        writers: dict[str, list[str]] = defaultdict(list)
+        initial: dict[str, str] = {}
+        for cid, dep in self._cells.items():
             dep.upstream.clear()
             dep.downstream.clear()
+            dep.input_producers = {}
+            for name in dep.writes:
+                writers[name].append(cid)
+                if name not in dep.reads:
+                    initial.setdefault(name, cid)
 
-        # Rebuild edges: if cell A reads var X and cell B writes var X, then A depends on B
-        for cell_id, dep in self._cells.items():
-            for var in dep.reads:
-                producer_id = self._var_producers.get(var)
-                if producer_id and producer_id != cell_id and producer_id in self._cells:
-                    dep.upstream.add(producer_id)
-                    self._cells[producer_id].downstream.add(cell_id)
+        latest: dict[str, str] = {}
+        consumers: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for cid, dep in self._cells.items():
+            for name in dep.reads:
+                source = latest.get(name, initial.get(name))
+                if source is not None and source != cid:
+                    dep.input_producers[name] = source
+                    dep.upstream.add(source)
+                    self._cells[source].downstream.add(cid)
+                    consumers[name, source].add(cid)
+            latest.update(dict.fromkeys(dep.writes, cid))
+        self._var_producers = latest
+
+        # Cells share a live Python namespace. Finish reading a value before the next
+        # writer can replace it, even when a reader waits for a forward dependency.
+        self._before_overwrite = defaultdict(set)
+        for name, versions in writers.items():
+            if name in initial and versions[0] != initial[name]:
+                versions.remove(initial[name])
+                versions.insert(0, initial[name])
+            for old, new in zip(versions, versions[1:]):
+                self._before_overwrite[new].add(old)
+                self._before_overwrite[new].update(consumers.get((name, old), set()) - {new})
 
     def _find_downstream(self, cell_id: str) -> set[str]:
-        """Find all transitively downstream cells (BFS)."""
-        visited: set[str] = set()
-        queue = [cell_id]
-
+        if cell_id not in self._cells:
+            return set()
+        visited = {cell_id}
+        queue = deque([cell_id])
         while queue:
-            current = queue.pop(0)
-            if current in self._cells:
-                for downstream_id in self._cells[current].downstream:
-                    if downstream_id not in visited:
-                        visited.add(downstream_id)
-                        queue.append(downstream_id)
-
-        return visited
+            for child in self._cells[queue.popleft()].downstream - visited:
+                visited.add(child)
+                queue.append(child)
+        return visited - {cell_id}
 
     def to_dict(self) -> dict:
         """Serialize the graph for API/WebSocket transmission."""
@@ -535,6 +472,7 @@ class ReactiveGraph:
                     "reads": sorted(dep.reads),
                     "writes": sorted(dep.writes),
                     "upstream": sorted(dep.upstream),
+                    "input_producers": dict(sorted(dep.input_producers.items())),
                     "downstream": sorted(dep.downstream),
                     "state": dep.state.value,
                 }

@@ -77,6 +77,10 @@ The browser opens automatically. You're ready to build.
 
 ---
 
+## Open a notebook in VS Code
+
+Install **FlowyML Studio** from an SDK release that includes the extension, then right-click a percent-format `.py` notebook and choose **Open as FlowyML Notebook**. Select the Python environment that contains `flowyml-notebook`. You can edit Python, Markdown and SQL cells, run a cell and its dependents, and inspect the notebook DAG. Both editors use the same Python source file. [VS Code extension and installation guide](https://github.com/UnicoLab/FlowyML/tree/main/extensions/vscode)
+
 ## 🌟 Features
 
 ### 📊 Rich Data Exploration
@@ -111,7 +115,9 @@ Every DataFrame gets **automatic profiling** — statistics, distributions, corr
 
 ### 🔄 Reactive DAG Engine
 
-Cells are nodes in a **dependency graph**. Change a variable, and only dependent cells re-execute — automatically. Visualize the full pipeline with the built-in DAG view.
+The DAG labels each Python connection with the variable that flows between its cells. If one cell loads `rows`, another updates `rows`, and a third counts them, the count depends on the update. Moving a cell changes which value its readers see.
+
+**Run All** executes each cell once, including SQL cells. Editing Python marks the cell and its affected readers as stale. Use the stale-cell button to recompute them together. When an edit needs a value that was overwritten in the kernel, the notebook reruns its producer first. The notebook bundles the Python, SQL, and Markdown editors so you can edit and run locally while offline.
 
 <p align="center">
   <img src="docs/screenshots/dag.png" alt="Pipeline DAG View" width="60%"/>

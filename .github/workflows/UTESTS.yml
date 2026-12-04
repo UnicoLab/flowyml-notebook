@@ -10,6 +10,8 @@ on:
       - "pyproject.toml"
       - "poetry.lock"
       - "tests/**"
+      - "flowyml_notebook/frontend/**"
+      - ".github/workflows/UTESTS.yml"
   pull_request:
     branches:
       - dev
@@ -23,6 +25,8 @@ on:
       - "pyproject.toml"
       - "poetry.lock"
       - "tests/**"
+      - "flowyml_notebook/frontend/**"
+      - ".github/workflows/UTESTS.yml"
   workflow_dispatch:
     inputs:
       PYTHON_VERSION:
@@ -34,6 +38,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  notebook-browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: flowyml_notebook/frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build and test the frontend
+        working-directory: flowyml_notebook/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Exercise the built notebook in Chromium
+        run: |
+          python -m pip install '.[sql]' pytest playwright
+          python -m playwright install --with-deps chromium
+          python -I -m pytest -q --import-mode=importlib tests/browser/smoke.py
+
   # Fast smoke test job for quick feedback
   smoke-test:
     runs-on: ubuntu-latest

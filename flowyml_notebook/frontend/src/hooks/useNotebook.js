@@ -5,16 +5,10 @@
  */
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 
+import { createCellEdits } from './cellEdits';
+
 const API = '/api';
 const AUTO_SAVE_INTERVAL = 30000; // 30 seconds
-
-function debounce(fn, ms) {
-  let timer;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
-  };
-}
 
 export function useNotebook() {
   const [cells, setCells] = useState([]);
@@ -34,7 +28,6 @@ export function useNotebook() {
   const dirtyRef = useRef(false);
   const kernelStatusRef = useRef(kernelStatus);
   const cellsRef = useRef(cells);
-  const graphRef = useRef(graph);
   const pushUndoRef = useRef(null);
 
   // --- Declare callbacks BEFORE any useEffect that references them ---
@@ -45,9 +38,21 @@ export function useNotebook() {
     setSaveStatus('idle');
   }, []);
 
+  const edits = useMemo(() => createCellEdits(async (cellId, source) => {
+    const res = await fetch(API + '/cells/' + cellId, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source }),
+    });
+    if (!res.ok) throw new Error('Could not save cell edits (HTTP ' + res.status + ')');
+    const data = await res.json();
+    if (data.graph) setGraph(data.graph);
+  }, () => setSaveStatus('error')), []);
+
   const performAutoSave = useCallback(async () => {
     setSaveStatus('saving');
     try {
+      await edits.flush();
       const res = await fetch(`${API}/auto-save`, { method: 'POST' });
       const data = await res.json();
       if (data.saved) {
@@ -62,7 +67,7 @@ export function useNotebook() {
     } catch {
       setSaveStatus('error');
     }
-  }, []);
+  }, [edits]);
 
   const handleKernelMessage = useCallback((msg) => {
     const { type, data } = msg;
@@ -232,9 +237,6 @@ export function useNotebook() {
     cellsRef.current = cells;
   }, [cells]);
 
-  useEffect(() => {
-    graphRef.current = graph;
-  }, [graph]);
 
   // --- Actions ---
 
@@ -264,28 +266,11 @@ export function useNotebook() {
     }
   }, [markDirty]);
 
-  const debouncedApiUpdate = useRef(null);
-  if (!debouncedApiUpdate.current) {
-    debouncedApiUpdate.current = debounce(async (cellId, source) => {
-      try {
-        const res = await fetch(`${API}/cells/${cellId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source }),
-        });
-        const data = await res.json();
-        if (data.graph) setGraph(data.graph);
-      } catch (e) {
-        console.error('Update cell API error:', e);
-      }
-    }, 300);
-  }
-
-  const updateCell = useCallback(async (cellId, source) => {
+  const updateCell = useCallback((cellId, source) => {
     setCells(prev => prev.map(c => c.id === cellId ? { ...c, source } : c));
     markDirty();
-    debouncedApiUpdate.current(cellId, source);
-  }, [markDirty]);
+    edits.update(cellId, source);
+  }, [edits, markDirty]);
 
   const deleteCell = useCallback(async (cellId) => {
     // Capture cell for undo before removing
@@ -297,11 +282,15 @@ export function useNotebook() {
     setCells(prev => prev.filter(c => c.id !== cellId));
     markDirty();
     try {
-      await fetch(`${API}/cells/${cellId}`, { method: 'DELETE' });
+      await edits.flush();
+      const res = await fetch(`${API}/cells/${cellId}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.graph) setGraph(data.graph);
     } catch (e) {
       console.error('Delete cell failed:', e);
     }
-  }, [markDirty]);
+  }, [edits, markDirty]);
 
   const moveCell = useCallback(async (cellId, newIndex) => {
     // Optimistic update
@@ -315,144 +304,71 @@ export function useNotebook() {
     });
     markDirty();
     try {
-      await fetch(`${API}/cells/${cellId}/move?index=${newIndex}`, { method: 'POST' });
+      await edits.flush();
+      const res = await fetch(`${API}/cells/${cellId}/move?index=${newIndex}`, { method: 'POST' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (data.graph) setGraph(data.graph);
     } catch (e) {
       console.error('Move cell failed:', e);
     }
-  }, [markDirty]);
+  }, [edits, markDirty]);
 
-  const executeCell = useCallback(async (cellId) => {
-    setExecuting(cellId);
-    // Track kernel startup for the very first execution
-    if (kernelStatusRef.current === 'idle') {
-      setKernelStatus('starting');
-    }
-    setGraph(prev => ({
-      ...prev,
-      cells: {
-        ...prev.cells,
-        [cellId]: { ...prev.cells?.[cellId], state: 'running' },
-      },
-    }));
-
+  const runningRequest = useRef(false);
+  const [executionError, setExecutionError] = useState('');
+  const execute = useCallback(async (cellId = null, batch = 'all') => {
+    if (runningRequest.current) return;
+    runningRequest.current = true;
+    setExecuting(cellId ?? batch);
+    setExecutionError('');
+    if (kernelStatusRef.current === 'idle') setKernelStatus('starting');
     try {
-      const res = await fetch(`${API}/cells/${cellId}/execute`, { method: 'POST' });
-
-      // Kernel is now ready after first successful execution
-      if (kernelStatusRef.current !== 'ready') {
-        setKernelStatus('ready');
-      }
-
-      if (!res.ok) {
-        const errorText = await res.text().catch(() => `HTTP ${res.status}`);
-        setCells(prev => prev.map(c =>
-          c.id === cellId
-            ? { ...c, outputs: [{ output_type: 'error', data: `Execution failed: ${errorText}` }] }
-            : c
-        ));
-        setGraph(prev => ({
-          ...prev,
-          cells: { ...prev.cells, [cellId]: { ...prev.cells?.[cellId], state: 'error' } },
-        }));
-        setExecuting(null);
-        return;
-      }
-
+      await edits.flush();
+      const url = cellId === null ? API + '/execute-' + batch : API + '/cells/' + cellId + '/execute';
+      const res = await fetch(url, { method: 'POST' });
+      if (!res.ok) throw new Error((await res.text()) || 'HTTP ' + res.status);
       const data = await res.json();
-
-      if (data.results) {
-        for (const result of data.results) {
-          setCells(prev => prev.map(c =>
-            c.id === result.cell_id
-              ? {
-                  ...c,
-                  outputs: result.outputs || [],
-                  execution_count: (c.execution_count || 0) + 1,
-                  last_executed: new Date().toISOString(),
-                  duration_seconds: result.duration_seconds || 0,
-                  memory_delta_mb: result.memory_delta_mb || 0,
-                  cpu_time_s: result.cpu_time_s || 0,
-                  peak_memory_mb: result.peak_memory_mb || 0,
-                }
-              : c
-          ));
-          setGraph(prev => ({
-            ...prev,
-            cells: {
-              ...prev.cells,
-              [result.cell_id]: {
-                ...prev.cells?.[result.cell_id],
-                state: result.success ? 'success' : 'error',
-              },
-            },
-          }));
-        }
-      }
-      // Server graph is authoritative — it has correct states after reactive cascade
-      if (data.graph) setGraph(data.graph);
-      if (data.variables) setVariables(data.variables);
-      markDirty();
-    } catch (err) {
-      console.error('Execute cell error:', err);
-      if (kernelStatusRef.current === 'starting') setKernelStatus('error');
-      setCells(prev => prev.map(c =>
-        c.id === cellId
-          ? { ...c, outputs: [{ output_type: 'error', data: `Network error: ${err.message}` }] }
-          : c
-      ));
-      setGraph(prev => ({
-        ...prev,
-        cells: { ...prev.cells, [cellId]: { ...prev.cells?.[cellId], state: 'error' } },
+      const results = new Map(data.results.map(result => [result.cell_id, result]));
+      setCells(prev => prev.map(cell => {
+        const result = results.get(cell.id);
+        if (!result) return cell;
+        return {
+          ...cell,
+          outputs: result.outputs,
+          execution_count: result.execution_count ?? (cell.execution_count || 0) + 1,
+          last_executed: result.last_executed ?? new Date().toISOString(),
+          duration_seconds: result.duration_seconds,
+          memory_delta_mb: result.memory_delta_mb,
+          cpu_time_s: result.cpu_time_s,
+          peak_memory_mb: result.peak_memory_mb,
+        };
       }));
-    }
-    setExecuting(null);
-  }, [markDirty]);
-
-  const executeAll = useCallback(async () => {
-    setExecuting('all');
-    try {
-      // Execute cells one by one in order for proper progress feedback
-      const cellsCopy = [...cellsRef.current];
-      for (const cell of cellsCopy) {
-        if (cell.cell_type !== 'code') continue;
-        setExecuting(cell.id);
-        try {
-          const res = await fetch(`${API}/cells/${cell.id}/execute`, { method: 'POST' });
-          if (res.ok) {
-            const data = await res.json();
-            if (data.outputs !== undefined) {
-              setCells(prev => prev.map(c =>
-                c.id === cell.id
-                  ? {
-                      ...c,
-                      outputs: data.outputs || [],
-                      execution_count: (c.execution_count || 0) + 1,
-                      last_executed: new Date().toISOString(),
-                    }
-                  : c
-              ));
-            }
-            if (data.graph) setGraph(data.graph);
-            if (data.variables) setVariables(data.variables);
-          }
-        } catch (cellErr) {
-          console.error(`Error executing cell ${cell.id}:`, cellErr);
-        }
-      }
+      setGraph(data.graph);
+      setVariables(data.variables);
+      setKernelStatus('ready');
       markDirty();
-    } catch (err) {
-      console.error('Execute all error:', err);
+    } catch (error) {
+      setExecutionError(error.message);
+      if (kernelStatusRef.current !== 'ready') setKernelStatus('error');
+    } finally {
+      runningRequest.current = false;
+      setExecuting(null);
     }
-    setExecuting(null);
-  }, [markDirty]);
+  }, [edits, markDirty]);
+  const executeCell = useCallback(cellId => execute(cellId), [execute]);
+  const executeAll = useCallback(() => execute(), [execute]);
 
   const resetKernel = useCallback(async () => {
-    await fetch(`${API}/kernel/reset`, { method: 'POST' });
+    await edits.flush();
+    const res = await fetch(API + '/kernel/reset', { method: 'POST' });
+    if (!res.ok) throw new Error('Kernel reset failed (HTTP ' + res.status + ')');
+    const data = await res.json();
     setVariables({});
-    setGraph({ cells: {}, var_producers: {} });
+    setGraph(data.graph);
+    setExecutionError('');
     setCells(prev => prev.map(c => ({ ...c, outputs: [], execution_count: 0 })));
     setKernelStatus('idle');
-  }, []);
+  }, [edits]);
 
   // --- Clear outputs ---
 
@@ -492,20 +408,12 @@ export function useNotebook() {
       .map(([id]) => id);
   }, [graph]);
 
-  const runStaleCells = useCallback(async () => {
-    if (staleCellIds.length === 0) return;
-    // Execute stale cells in sequence (each will cascade reactively)
-    for (const cellId of staleCellIds) {
-      // Re-check state since previous execution may have resolved staleness
-      const currentState = graphRef.current?.cells?.[cellId]?.state;
-      if (currentState !== 'stale') continue;
-      await executeCell(cellId);
-    }
-  }, [staleCellIds, executeCell]);
+  const runStaleCells = useCallback(() => execute(null, 'stale'), [execute]);
 
   const saveNotebook = useCallback(async (path) => {
     setSaveStatus('saving');
     try {
+      await edits.flush();
       const res = await fetch(`${API}/save`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -520,7 +428,7 @@ export function useNotebook() {
     } catch {
       setSaveStatus('error');
     }
-  }, []);
+  }, [edits]);
 
   const uploadCSV = useCallback(async (file) => {
     const formData = new FormData();
@@ -635,6 +543,7 @@ export function useNotebook() {
   // Load demo notebook
   const loadDemo = useCallback(async () => {
     try {
+      await edits.flush();
       const res = await fetch(`${API}/demo/load`);
       if (res.ok) {
         const state = await res.json();
@@ -643,7 +552,7 @@ export function useNotebook() {
     } catch (e) {
       console.error('Load demo failed:', e);
     }
-  }, [loadNotebookState]);
+  }, [edits, loadNotebookState]);
 
   // --- Collaboration: Comments ---
   const [comments, setComments] = useState([]);
@@ -786,6 +695,7 @@ export function useNotebook() {
   const saveAs = useCallback(async ({ path, name, format }) => {
     setSaveStatus('saving');
     try {
+      await edits.flush();
       const res = await fetch(`${API}/save-as`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -804,10 +714,11 @@ export function useNotebook() {
     } catch {
       setSaveStatus('error');
     }
-  }, []);
+  }, [edits]);
 
   const openFile = useCallback(async (filePath) => {
     try {
+      await edits.flush();
       const res = await fetch(`${API}/load-file`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -828,7 +739,7 @@ export function useNotebook() {
     } catch (e) {
       console.error('Open file failed:', e);
     }
-  }, []);
+  }, [edits]);
 
   // --- Kernel switch/refresh ---
 
@@ -844,6 +755,8 @@ export function useNotebook() {
       if (res.ok) {
         setKernelStatus('ready');
         setVariables({});
+        setGraph(data.graph);
+        setExecutionError('');
         setCells(prev => prev.map(c => ({ ...c, outputs: [], execution_count: 0 })));
         // Refresh kernel info
         const infoRes = await fetch(`${API}/kernel/status`);
@@ -968,7 +881,7 @@ export function useNotebook() {
   return {
     cells, setCells, graph, variables, metadata,
     sessionId, connected, executing,
-    dirty, saveStatus, lastSaved,
+    dirty, saveStatus, lastSaved, executionError,
     kernelStatus, kernelInfo,
     addCell, updateCell, deleteCell, moveCell,
     executeCell, executeAll, resetKernel, saveNotebook, uploadCSV,

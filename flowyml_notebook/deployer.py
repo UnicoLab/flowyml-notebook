@@ -190,7 +190,7 @@ CMD ["python", "{Path(pipeline_path).name}"]
     try:
         import flowyml
 
-        reqs.insert(0, f"flowyml>={flowyml.__version__}")
+        reqs.insert(0, f"flowyml[basic]>={flowyml.__version__}")
     except ImportError:
         pass
     Path("requirements.txt").write_text("\n".join(reqs) + "\n", encoding="utf-8")

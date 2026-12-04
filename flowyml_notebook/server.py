@@ -396,7 +396,7 @@ class NotebookServer:
                 name=cell.name,
             )
             if cell.index is not None:
-                self.notebook.notebook.move_cell(new_cell.id, cell.index)
+                self.notebook.move_cell(new_cell.id, cell.index)
             return new_cell.to_dict()
 
         @app.put("/api/cells/{cell_id}")
@@ -414,13 +414,39 @@ class NotebookServer:
             """Delete a cell."""
             stale = self.notebook.graph.remove_cell(cell_id)
             self.notebook.notebook.remove_cell(cell_id)
-            return {"deleted": cell_id, "stale_cells": list(stale)}
+            return {
+                "deleted": cell_id,
+                "stale_cells": sorted(stale),
+                "graph": self.notebook.graph.to_dict(),
+            }
 
         @app.post("/api/cells/{cell_id}/move")
         async def move_cell(cell_id: str, index: int):
             """Move a cell to a new position."""
-            self.notebook.notebook.move_cell(cell_id, index)
-            return {"moved": cell_id, "index": index}
+            if self.notebook.notebook.get_cell(cell_id) is None:
+                raise HTTPException(404, "Cell not found")
+            stale = self.notebook.move_cell(cell_id, index)
+            return {
+                "moved": cell_id,
+                "index": index,
+                "stale_cells": sorted(stale),
+                "graph": self.notebook.graph.to_dict(),
+            }
+
+        def execution_response(results):
+            cells = {c.id: c for c in self.notebook.cells}
+            return {
+                "results": [
+                    {
+                        **r.to_dict(),
+                        "execution_count": cells[r.cell_id].execution_count,
+                        "last_executed": cells[r.cell_id].last_executed,
+                    }
+                    for r in results
+                ],
+                "graph": self.notebook.graph.to_dict(),
+                "variables": self.notebook.session.get_variables(),
+            }
 
         @app.post("/api/cells/{cell_id}/execute")
         async def execute_cell(cell_id: str, reactive: bool = True):
@@ -430,21 +456,17 @@ class NotebookServer:
             else:
                 result = self.notebook.execute_cell(cell_id)
                 results = [result]
-            return {
-                "results": [r.to_dict() for r in results],
-                "graph": self.notebook.graph.to_dict(),
-                "variables": self.notebook.session.get_variables(),
-            }
+            return execution_response(results)
 
         @app.post("/api/execute-all")
         async def execute_all():
             """Execute all cells."""
             results = self.notebook.run()
-            return {
-                "results": [r.to_dict() for r in results],
-                "graph": self.notebook.graph.to_dict(),
-                "variables": self.notebook.session.get_variables(),
-            }
+            return execution_response(results)
+
+        @app.post("/api/execute-stale")
+        async def execute_stale():
+            return execution_response(self.notebook.run_stale())
 
         # ===== Clear Cell Outputs =====
 
@@ -2056,14 +2078,10 @@ class NotebookServer:
             await create_snapshot()
 
             snap = json_mod.loads(snapshot_file.read_text())
-            # Clear current cells and restore from snapshot
-            self.notebook.cells.clear()
-            for cell_data in snap.get("cells", []):
-                _cell = self.notebook.cell(
-                    source=cell_data.get("source", ""),
-                    cell_type=CellType(cell_data.get("cell_type", "code")),
-                    name=cell_data.get("name", ""),
-                )
+            self.notebook.load_from_dict(
+                {"metadata": self.notebook.notebook.metadata.to_dict(), "cells": snap.get("cells", [])},
+                path=self.notebook.file_path,
+            )
 
             return {"restored": True, "cell_count": len(self.notebook.cells)}
 
@@ -2261,8 +2279,8 @@ class NotebookServer:
         @app.post("/api/kernel/reset")
         async def reset_kernel():
             """Reset the execution kernel."""
-            self.notebook.session.reset()
-            return {"status": "reset"}
+            self.notebook.reset_kernel()
+            return {"status": "reset", "graph": self.notebook.graph.to_dict()}
 
         @app.get("/api/kernel/status")
         async def kernel_status():
@@ -2324,7 +2342,7 @@ class NotebookServer:
                 raise HTTPException(400, f"Python at {python_path} timed out")
 
             # Reset the current session
-            self.notebook.session.reset()
+            self.notebook.reset_kernel()
 
             # For now, we cannot truly switch the interpreter mid-process.
             # What we CAN do is reset the IPython kernel and set up the new
@@ -2340,6 +2358,7 @@ class NotebookServer:
                 "status": "ready",
                 "python_path": python_path,
                 "version": version,
+                "graph": self.notebook.graph.to_dict(),
                 "message": f"Kernel reset. Using Python {version}. All state has been cleared.",
             }
 
@@ -2445,27 +2464,7 @@ class NotebookServer:
                 },
             ]
 
-            # Load the demo cells into the current notebook
-            self.notebook.notebook.metadata.name = "FlowyML E2E Demo"
-            self.notebook.notebook.cells.clear()
-            for cell_data in demo_cells:
-                from flowyml_notebook.cells import Cell, CellType
-
-                ct = CellType.CODE if cell_data["cell_type"] == "code" else CellType.MARKDOWN
-                cell = Cell(
-                    id=cell_data["id"],
-                    cell_type=ct,
-                    source=cell_data["source"],
-                    name=cell_data.get("name", ""),
-                )
-                self.notebook.notebook.cells.append(cell)
-                try:
-                    self.notebook.graph.add_cell(cell.id)
-                    if ct == CellType.CODE:
-                        self.notebook.graph.analyze_cell(cell.id, cell.source)
-                except Exception:
-                    pass  # graph analysis is optional
-
+            self.notebook.load_from_dict({"metadata": {"name": "FlowyML E2E Demo"}, "cells": demo_cells})
             return self.notebook.get_state()
 
         @app.get("/api/notebooks")
@@ -2524,16 +2523,7 @@ class NotebookServer:
             nb_data = self.nb_manager.get_notebook(nb_id)
             if not nb_data:
                 raise HTTPException(404, "Notebook not found")
-            # Load the notebook data into the current session
-            cells_data = nb_data.get("cells", [])
-            self.notebook.notebook.cells.clear()
-            for cell_data in cells_data:
-                self.notebook.cell(
-                    source=cell_data.get("source", ""),
-                    cell_type=CellType(cell_data.get("cell_type", "code")),
-                    name=cell_data.get("name", ""),
-                )
-            self.notebook.notebook.metadata.name = nb_data.get("name", "untitled")
+            self.notebook.load_from_dict(nb_data)
             self.current_nb_id = nb_id
             return self.notebook.get_state()
 
@@ -3316,13 +3306,10 @@ Dataset profile:
 
             if snapshot_file.exists():
                 snap = json_mod.loads(snapshot_file.read_text())
-                self.notebook.cells.clear()
-                for cell_data in snap.get("cells", []):
-                    self.notebook.cell(
-                        source=cell_data.get("source", ""),
-                        cell_type=CellType(cell_data.get("cell_type", "code")),
-                        name=cell_data.get("name", ""),
-                    )
+                self.notebook.load_from_dict(
+                    {"metadata": self.notebook.notebook.metadata.to_dict(), "cells": snap.get("cells", [])},
+                    path=self.notebook.file_path,
+                )
                 return {
                     "restored": True,
                     "source": "snapshot",
@@ -4298,7 +4285,7 @@ Dataset profile:
 
             content = await file.read()
             nb_data = json.loads(content)
-            self.notebook.notebook = from_ipynb(nb_data)
+            self.notebook.load_document(from_ipynb(nb_data))
             return {
                 "notebook": self.notebook.notebook.to_dict(),
                 "cells": [c.to_dict() for c in self.notebook.notebook.cells],
@@ -4495,7 +4482,7 @@ Dataset profile:
         # --- Frontend Serving ---
 
         frontend_dir = Path(__file__).parent / "frontend" / "dist"
-        if frontend_dir.exists():
+        if (frontend_dir / "assets").is_dir() and (frontend_dir / "index.html").is_file():
             app.mount("/assets", StaticFiles(directory=frontend_dir / "assets"), name="assets")
 
             @app.get("/{path:path}")

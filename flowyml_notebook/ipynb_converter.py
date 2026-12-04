@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from pathlib import Path
 
@@ -30,6 +31,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Import: .ipynb → FlowyML
 # ---------------------------------------------------------------------------
+
+
+def _cell_id(candidate: object, seen: set[str]) -> str:
+    """Preserve valid Jupyter IDs, including short names and full UUIDs."""
+    if (
+        not isinstance(candidate, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", candidate)
+        or candidate in seen
+    ):
+        candidate = uuid.uuid4().hex
+        while candidate in seen:
+            candidate = uuid.uuid4().hex
+    seen.add(candidate)
+    return candidate
 
 
 def from_ipynb(source: str | Path | dict) -> NotebookFile:
@@ -76,8 +91,11 @@ def from_ipynb(source: str | Path | dict) -> NotebookFile:
 
     # --- Convert cells ---
     cells: list[Cell] = []
+    seen: set[str] = set()
     for i, ipynb_cell in enumerate(data.get("cells", [])):
-        cell = _convert_ipynb_cell(ipynb_cell, index=i)
+        cell = _convert_ipynb_cell(
+            ipynb_cell, index=i, cell_id=_cell_id(ipynb_cell.get("id"), seen)
+        )
         if cell is not None:
             cells.append(cell)
 
@@ -89,7 +107,7 @@ def from_ipynb(source: str | Path | dict) -> NotebookFile:
     return notebook
 
 
-def _convert_ipynb_cell(ipynb_cell: dict, index: int) -> Cell | None:
+def _convert_ipynb_cell(ipynb_cell: dict, index: int, cell_id: str) -> Cell | None:
     """Convert a single .ipynb cell dict into a FlowyML Cell."""
     cell_type_str = ipynb_cell.get("cell_type", "code")
     source_data = ipynb_cell.get("source", "")
@@ -102,11 +120,6 @@ def _convert_ipynb_cell(ipynb_cell: dict, index: int) -> Cell | None:
 
     # Strip trailing newline (common in .ipynb)
     source = source.rstrip("\n")
-
-    # Cell ID — use .ipynb id if available, else generate
-    cell_id = ipynb_cell.get("id", str(uuid.uuid4())[:8])
-    if len(cell_id) > 8:
-        cell_id = cell_id[:8]
 
     # Map cell types
     if cell_type_str == "code":
@@ -260,9 +273,10 @@ def to_ipynb(notebook: NotebookFile, include_outputs: bool = True) -> dict:
         A dict representing a valid ``.ipynb`` v4 JSON structure.
     """
     ipynb_cells = []
+    seen: set[str] = set()
 
     for cell in notebook.cells:
-        ipynb_cell = _to_ipynb_cell(cell, include_outputs=include_outputs)
+        ipynb_cell = _to_ipynb_cell(cell, _cell_id(cell.id, seen), include_outputs=include_outputs)
         ipynb_cells.append(ipynb_cell)
 
     return {
@@ -293,13 +307,8 @@ def to_ipynb(notebook: NotebookFile, include_outputs: bool = True) -> dict:
     }
 
 
-def _to_ipynb_cell(cell: Cell, include_outputs: bool = True) -> dict:
+def _to_ipynb_cell(cell: Cell, cell_id: str, include_outputs: bool = True) -> dict:
     """Convert a FlowyML Cell to a .ipynb cell dict."""
-    cell_id = cell.id
-    # .ipynb cell IDs should be longer UUIDs, but short ones are also valid
-    if len(cell_id) < 8:
-        cell_id = cell_id + str(uuid.uuid4())[: 8 - len(cell_id)]
-
     if cell.cell_type == CellType.CODE:
         outputs = _to_ipynb_outputs(cell.outputs) if include_outputs else []
         return {

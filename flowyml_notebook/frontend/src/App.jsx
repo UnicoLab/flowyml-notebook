@@ -515,6 +515,7 @@ export default function App() {
 
       {/* Status Bar */}
       <StatusBar
+        executionError={notebook.executionError}
         sessionId={notebook.sessionId}
         connected={notebook.connected}
         cellCount={notebook.cells.length}

@@ -204,7 +204,7 @@ class NotebookKernel:
         cell = self.notebook.cell(source, cell_type, name)
 
         if index is not None:
-            self.notebook.notebook.move_cell(cell.id, index)
+            self.notebook.move_cell(cell.id, index)
 
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
 
@@ -230,7 +230,7 @@ class NotebookKernel:
         """Move a cell to a new position."""
         cell_id = data.get("cell_id")
         new_index = data.get("index", 0)
-        self.notebook.notebook.move_cell(cell_id, new_index)
+        self.notebook.move_cell(cell_id, new_index)
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
 
     async def _handle_interrupt(self, ws: Any, data: dict) -> None:
@@ -240,10 +240,7 @@ class NotebookKernel:
 
     async def _handle_reset(self, ws: Any, data: dict) -> None:
         """Reset the kernel (clear namespace)."""
-        self.notebook.session.reset()
-        # Mark all cells as idle
-        for cell in self.notebook.cells:
-            self.notebook.graph.set_cell_state(cell.id, CellState.IDLE)
+        self.notebook.reset_kernel()
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
         await self._send(ws, KernelMessage.KERNEL_STATUS, {"status": "restarted"})
 
