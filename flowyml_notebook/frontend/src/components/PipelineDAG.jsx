@@ -221,12 +221,6 @@ export default function PipelineDAG({ cells, graph, executing, onClose, onCellCl
       return { cell, index: i, detections, io, state };
     });
 
-    const cellProductions = {};
-    for (const [v, pid] of Object.entries(varProducers)) {
-      if (!cellProductions[pid]) cellProductions[pid] = [];
-      cellProductions[pid].push(v);
-    }
-
     // Cell nodes
     cellData.forEach(({ cell, index, detections, io, state }) => {
       const preview = (cell.source || '').split('\n')[0]?.slice(0, 50) || '';
@@ -243,7 +237,7 @@ export default function PipelineDAG({ cells, graph, executing, onClose, onCellCl
           cellId: cell.id, cellType: cell.cell_type, label: name, index,
           state: cell.id === executing ? 'running' : state,
           executionCount: cell.execution_count || 0, preview,
-          variables: cellProductions[cell.id] || [],
+          variables: cellStates[cell.id]?.writes || [],
           flowymlDetections: detections,
           declaredInputs: io.inputs, declaredOutputs: io.outputs,
           highlighted: isHighlighted, onCellClick, onExecuteCell,
@@ -324,7 +318,7 @@ export default function PipelineDAG({ cells, graph, executing, onClose, onCellCl
       const cellInfo = cellStates[cell.id];
       if (cellInfo?.reads) {
         for (const dep of cellInfo.reads) {
-          const pid = varProducers[dep];
+          const pid = cellInfo.input_producers?.[dep];
           if (pid && pid !== cell.id) {
             const eid = `var-${pid}-${cell.id}-${dep}`;
             if (!edgeSet.has(eid)) {
@@ -339,17 +333,6 @@ export default function PipelineDAG({ cells, graph, executing, onClose, onCellCl
             }
           }
         }
-      }
-    }
-
-    // Fallback: sequential flow if no edges
-    if (edges.length === 0 && cellData.length > 1) {
-      for (let i = 0; i < cellData.length - 1; i++) {
-        edges.push({
-          id: `seq-${i}`, source: cellData[i].cell.id, target: cellData[i + 1].cell.id,
-          type: 'smoothstep',
-          style: { stroke: '#94a3b8', strokeWidth: 2, strokeDasharray: '6 4' },
-        });
       }
     }
 

@@ -7,8 +7,10 @@ NotebookSession, and streams outputs back in real-time.
 import asyncio
 import json
 import logging
+import os
 import traceback
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from flowyml_notebook.cells import CellType
@@ -59,6 +61,9 @@ class NotebookKernel:
 
     def __init__(self, notebook: Notebook | None = None):
         self.notebook = notebook or Notebook()
+        self.workspace = Path(
+            os.environ.get("FMLN_WORKSPACE_DIR") or self.notebook.workspace
+        ).resolve()
         self._connections: list[Any] = []  # WebSocket connections
         self._executing = False
         self._interrupt_requested = False
@@ -204,7 +209,7 @@ class NotebookKernel:
         cell = self.notebook.cell(source, cell_type, name)
 
         if index is not None:
-            self.notebook.notebook.move_cell(cell.id, index)
+            self.notebook.move_cell(cell.id, index)
 
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
 
@@ -230,7 +235,7 @@ class NotebookKernel:
         """Move a cell to a new position."""
         cell_id = data.get("cell_id")
         new_index = data.get("index", 0)
-        self.notebook.notebook.move_cell(cell_id, new_index)
+        self.notebook.move_cell(cell_id, new_index)
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
 
     async def _handle_interrupt(self, ws: Any, data: dict) -> None:
@@ -240,10 +245,7 @@ class NotebookKernel:
 
     async def _handle_reset(self, ws: Any, data: dict) -> None:
         """Reset the kernel (clear namespace)."""
-        self.notebook.session.reset()
-        # Mark all cells as idle
-        for cell in self.notebook.cells:
-            self.notebook.graph.set_cell_state(cell.id, CellState.IDLE)
+        self.notebook.reset_kernel()
         await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
         await self._send(ws, KernelMessage.KERNEL_STATUS, {"status": "restarted"})
 
@@ -278,11 +280,40 @@ class NotebookKernel:
         saved_path = self.notebook.save(path)
         await self._send(ws, KernelMessage.NOTEBOOK_SAVED, {"path": saved_path})
 
+    def workspace_path(self, name: str) -> Path:
+        """Resolve a file-browser request inside the workspace selected at startup."""
+        requested = Path(os.path.abspath(self.workspace / name))
+        if not requested.is_relative_to(self.workspace):
+            raise ValueError("Choose a path inside the notebook workspace")
+        directory = self.workspace
+        for component in requested.relative_to(self.workspace).parts:
+            entry = next((child for child in directory.iterdir() if child.name == component), None)
+            if entry is None:
+                raise FileNotFoundError("Notebook file not found")
+            directory = entry.resolve()
+            if not directory.is_relative_to(self.workspace):
+                raise ValueError("Choose a path inside the notebook workspace")
+        return directory
+
+    def load_file(self, name: str) -> str:
+        path = self.workspace_path(name)
+        if not path.is_file():
+            raise FileNotFoundError("Notebook file not found")
+        if path.name.endswith(".fml.json"):
+            self.notebook.load_from_dict(
+                json.loads(path.read_text(encoding="utf-8")), path=str(path)
+            )
+        elif path.suffix in {".py", ".ipynb"}:
+            self.notebook.load(str(path))
+        else:
+            raise ValueError("Choose a .py, .ipynb or .fml.json notebook")
+        return str(path)
+
     async def _handle_load(self, ws: Any, data: dict) -> None:
         """Load notebook from file."""
         path = data.get("path")
         if path:
-            self.notebook.load(path)
+            path = self.load_file(path)
             await self._send(ws, KernelMessage.STATE_UPDATE, self.notebook.get_state())
             await self._send(ws, KernelMessage.NOTEBOOK_LOADED, {"path": path})
 

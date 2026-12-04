@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 
 export default function StatusBar({
-  sessionId, connected, cellCount, executing, variables,
+  sessionId, connected, cellCount, executing, executionError, variables,
   saveStatus, lastSaved, dirty,
   kernelStatus, kernelInfo,
   currentFilePath,
@@ -177,11 +177,16 @@ export default function StatusBar({
           </span>
         )}
 
+        {executionError && (
+          <span className="status-item kernel-error" role="alert" title={executionError}>
+            <AlertCircle size={12} /> {executionError}
+          </span>
+        )}
         {/* Execution indicator */}
         {executing && (
           <span className="status-item executing">
             <Zap size={10} />
-            Executing{executing !== 'all' ? ` cell` : ' all'}...
+            Executing{executing === 'all' ? ' all cells' : executing === 'stale' ? ' stale cells' : ' cell'}...
           </span>
         )}
 

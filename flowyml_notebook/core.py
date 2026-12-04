@@ -469,7 +469,9 @@ class NotebookSession:
             pass
 
         # Check for FlowyML asset types
-        if getattr(result.__class__, "__module__", None) and result.__class__.__module__.startswith("flowyml"):
+        if getattr(result.__class__, "__module__", None) and result.__class__.__module__.startswith(
+            "flowyml"
+        ):
             return CellOutput(
                 output_type="asset",
                 data=repr(result),
@@ -572,7 +574,9 @@ class Notebook:
         self.notebook = NotebookFile(metadata=NotebookMetadata(name=name, server=server or ""))
         self.session = NotebookSession()
         self.graph = ReactiveGraph()
+        self._live_writers: dict[str, str] = {}
         self.file_path = file_path
+        self.workspace = Path(file_path).resolve().parent if file_path else Path.cwd()
         self._connection = None
 
         # Load from file if provided
@@ -605,6 +609,11 @@ class Notebook:
             self.graph.update_cell(new_cell.id, source)
 
         return new_cell
+
+    def move_cell(self, cell_id: str, index: int) -> set[str]:
+        if not self.notebook.move_cell(cell_id, index):
+            raise ValueError(f"Cell {cell_id} not found")
+        return self.graph.reorder(cell.id for cell in self.cells if cell.cell_type == CellType.CODE)
 
     def update_cell(self, cell_id: str, source: str) -> set[str]:
         """Update a cell's source and get IDs of cells that need re-execution.
@@ -646,8 +655,11 @@ class Notebook:
 
         if result.success:
             self.graph.set_cell_state(cell_id, CellState.SUCCESS)
+            self._live_writers.update(dict.fromkeys(self.graph.get_writes(cell_id), cell_id))
         else:
             self.graph.set_cell_state(cell_id, CellState.ERROR)
+            for name in self.graph.get_writes(cell_id):
+                self._live_writers.pop(name, None)
 
         return result
 
@@ -665,86 +677,43 @@ class Notebook:
         Returns:
             List of ExecutionResults for all executed cells.
         """
-        results: list[ExecutionResult] = []
-        executed: set[str] = set()  # Deduplication for diamond dependencies
+        cell = self.notebook.get_cell(cell_id)
+        if cell is None or cell.cell_type != CellType.CODE:
+            return [self.execute_cell(cell_id)]
+        targets = {cell_id} | self.graph.mark_downstream_stale(cell_id)
+        return self._execute_order(self.graph.get_reactive_order(targets, self._live_writers))
 
-        # Execute the target cell
-        result = self.execute_cell(cell_id)
-        results.append(result)
-        executed.add(cell_id)
-
-        if not result.success:
-            return results  # Don't cascade on error
-
-        # Find and execute ALL transitively downstream cells
-        stale = self.graph.update_cell(cell_id, self.notebook.get_cell(cell_id).source)
-        if stale:
-            execution_order = self.graph.get_execution_order(stale)
-            for downstream_id in execution_order:
-                # Skip already-executed cells (deduplication for diamond deps)
-                if downstream_id in executed:
-                    continue
-                downstream_result = self.execute_cell(downstream_id)
-                results.append(downstream_result)
-                executed.add(downstream_id)
-
-                # Update graph for this cell too (it may have changed)
-                downstream_cell = self.notebook.get_cell(downstream_id)
-                if downstream_cell and downstream_cell.cell_type == CellType.CODE:
-                    self.graph.update_cell(downstream_id, downstream_cell.source)
-
-                if not downstream_result.success:
-                    # Mark remaining downstream as stale instead of executing
-                    for remaining_id in execution_order:
-                        if remaining_id not in executed:
-                            self.graph.set_cell_state(remaining_id, CellState.STALE)
-                    break
-
-        # Clear stale state for all successfully executed cells
-        for rid in executed:
-            if self.graph.get_cell_state(rid) != CellState.ERROR:
-                self.graph.set_cell_state(rid, CellState.SUCCESS)
-
-        return results
+    def run_stale(self) -> list[ExecutionResult]:
+        """Run edited cells and their affected consumers once in dependency order."""
+        return self._execute_order(
+            self.graph.get_reactive_order(self.graph.get_stale_cells(), self._live_writers)
+        )
 
     def run(self) -> list[ExecutionResult]:
-        """Execute all cells in dependency-safe order.
+        """Run each cell once, leaving Markdown and SQL in their document slots."""
+        code_order = iter(self.graph.get_execution_order())
+        return self._execute_order(
+            next(code_order) if cell.cell_type == CellType.CODE else cell.id for cell in self.cells
+        )
 
-        Returns:
-            List of ExecutionResults for all cells.
-        """
-        all_cell_ids = {cell.id for cell in self.notebook.cells if cell.cell_type == CellType.CODE}
-        execution_order = self.graph.get_execution_order(all_cell_ids)
-
-        # Include non-code cells in order (markdown, SQL)
-        ordered_ids = []
-        code_idx = 0
-        for cell in self.notebook.cells:
-            if cell.cell_type == CellType.CODE and cell.id in all_cell_ids:
-                # Insert in topological order
-                while code_idx < len(execution_order):
-                    ordered_ids.append(execution_order[code_idx])
-                    code_idx += 1
-                    if execution_order[code_idx - 1] == cell.id:
-                        break
-            else:
-                ordered_ids.append(cell.id)
-
-        # Add any remaining code cells
-        while code_idx < len(execution_order):
-            if execution_order[code_idx] not in ordered_ids:
-                ordered_ids.append(execution_order[code_idx])
-            code_idx += 1
-
+    def _execute_order(self, cell_ids) -> list[ExecutionResult]:
         results = []
-        for cell_id in ordered_ids:
-            result = self.execute_cell(cell_id)
+        for cid in cell_ids:
+            result = self.execute_cell(cid)
             results.append(result)
-            if not result.success and self.notebook.get_cell(cell_id).cell_type == CellType.CODE:
-                logger.warning(f"Cell {cell_id} failed, stopping execution")
+            if not result.success:
+                logger.warning("Cell %s failed, stopping execution", cid)
                 break
-
         return results
+
+    def reset_kernel(self) -> None:
+        self.session.reset()
+        self._live_writers.clear()
+        for cell in self.cells:
+            self.graph.set_cell_state(cell.id, CellState.IDLE)
+            cell.execution_count = 0
+            cell.last_executed = None
+            cell.outputs = []
 
     def save(self, path: str | None = None) -> str:
         """Save notebook to .py file.
@@ -817,45 +786,25 @@ class Notebook:
         if path.endswith(".ipynb"):
             from flowyml_notebook.ipynb_converter import from_ipynb
 
-            self.notebook = from_ipynb(path)
+            document = from_ipynb(path)
         else:
-            content = Path(path).read_text(encoding="utf-8")
-            self.notebook = parse_notebook(content)
+            document = parse_notebook(Path(path).read_text(encoding="utf-8"))
+        self.load_document(document, path)
+        logger.info("Notebook loaded from %s (%d cells)", path, len(self.cells))
+
+    def load_document(self, document: NotebookFile, path: str | None = None) -> None:
+        """Replace the current document and rebuild its bindings in one pass."""
+        graph = ReactiveGraph.from_cells(
+            (cell.id, cell.source) for cell in document.cells if cell.cell_type == CellType.CODE
+        )
+        self.notebook = document
+        self.graph = graph
+        self._live_writers.clear()
         self.file_path = path
 
-        # Rebuild reactive graph
-        for cell in self.notebook.cells:
-            if cell.cell_type == CellType.CODE:
-                self.graph.update_cell(cell.id, cell.source)
-
-        logger.info(f"Notebook loaded from {path} ({len(self.notebook.cells)} cells)")
-
-    def load_from_dict(self, data: dict) -> None:
-        """Load notebook from a dictionary (JSON data).
-
-        Args:
-            data: Notebook data dict with 'metadata' and 'cells' keys.
-        """
-        meta = data.get("metadata", {})
-        self.notebook.metadata.name = meta.get("name", "untitled")
-        self.notebook.metadata.description = meta.get("description", "")
-        self.notebook.metadata.server = meta.get("server", "")
-
-        # Clear and rebuild cells
-        self.notebook.cells.clear()
-        self.graph = ReactiveGraph()
-
-        for cell_data in data.get("cells", []):
-            cell_type = CellType(cell_data.get("cell_type", "code"))
-            new_cell = self.notebook.add_cell(
-                source=cell_data.get("source", ""),
-                cell_type=cell_type,
-                name=cell_data.get("name", ""),
-            )
-            if cell_type == CellType.CODE:
-                self.graph.update_cell(new_cell.id, new_cell.source)
-
-        logger.info(f"Notebook loaded from dict ({len(self.notebook.cells)} cells)")
+    def load_from_dict(self, data: dict, *, path: str | None = None) -> None:
+        """Restore cells, identifiers and saved results from a serialized notebook."""
+        self.load_document(NotebookFile.from_dict(data), path)
 
     def connect(self, server: str | None = None) -> None:
         """Connect to a centralized FlowyML server.

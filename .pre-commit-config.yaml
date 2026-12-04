@@ -1,5 +1,7 @@
+# npm writes the lockfile and Vite generates the bundled editor.
+exclude: ^flowyml_notebook/frontend/(dist/|package-lock\.json$)
 default_language_version:
-  python: python3.12
+  python: python3
 
 default_stages: [pre-commit]
 default_install_hook_types: [pre-commit, commit-msg]

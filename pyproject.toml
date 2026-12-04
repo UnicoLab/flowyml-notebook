@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-flowyml = ["flowyml>=1.8.0"]
+flowyml = ["flowyml[basic]>=1.8.0"]
 ai = [
     "openai>=1.0",
     "google-generativeai>=0.3",
@@ -62,7 +62,7 @@ docs = [
     "mkdocs-macros-plugin>=1.0.0",
 ]
 all = [
-    "flowyml>=1.8.0",
+    "flowyml[basic]>=1.8.0",
     "openai>=1.0",
     "google-generativeai>=0.3",
     "sqlalchemy>=2.0", "duckdb>=0.9",

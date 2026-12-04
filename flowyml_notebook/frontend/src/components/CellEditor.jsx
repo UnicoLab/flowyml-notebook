@@ -1,5 +1,4 @@
 import React, { useCallback, useRef, useState, useMemo, useEffect } from 'react';
-import Editor from '@monaco-editor/react';
 import CellOutput from './CellOutput';
 import MarkdownRenderer from './MarkdownRenderer';
 import {
@@ -11,6 +10,8 @@ import {
 } from 'lucide-react';
 import { detectFlowyML, wrapInStep, DETECTION_BADGES, extractAllArtifacts, getArtifactType } from '../data/flowymlSnippets';
 import { useFlowyMLAvailability } from '../hooks/useFlowyMLAvailability';
+
+const Editor = React.lazy(() => import('./NotebookEditor'));
 
 const CELL_TYPE_CONFIG = {
   code: { icon: Code, label: 'Python', language: 'python', badge: 'code' },
@@ -445,49 +446,51 @@ export default function CellEditor({
       {/* Editor (collapsible) */}
       {!collapsed && (
         <div className="cell-editor">
-          <Editor
-            height={editorHeight}
-            language={config.language}
-            value={cell.source || ''}
-            theme={theme === 'light' ? 'vs' : 'vs-dark'}
-            onChange={handleChange}
-            onMount={handleEditorMount}
-            options={{
-              minimap: { enabled: false },
-              scrollBeyondLastLine: false,
-              lineNumbers: 'on',
-              lineNumbersMinChars: 3,
-              glyphMargin: false,
-              folding: true,
-              fontSize: 13,
-              fontFamily: "'JetBrains Mono', 'Menlo', monospace",
-              fontLigatures: true,
-              renderWhitespace: 'none',
-              tabSize: 4,
-              insertSpaces: true,
-              wordWrap: 'on',
-              automaticLayout: true,
-              padding: { top: 8, bottom: 8 },
-              overviewRulerLanes: 0,
-              hideCursorInOverviewRuler: true,
-              overviewRulerBorder: false,
-              scrollbar: {
-                vertical: 'hidden',
-                horizontal: 'auto',
-                verticalScrollbarSize: 0,
-              },
-              contextmenu: true,
-              suggest: { showWords: true },
-              quickSuggestions: true,
-              bracketPairColorization: { enabled: true },
-              guides: { bracketPairs: true, indentation: true },
-              renderLineHighlight: 'line',
-              renderLineHighlightOnlyWhenFocus: true,
-              cursorBlinking: 'smooth',
-              cursorSmoothCaretAnimation: 'on',
-              smoothScrolling: true,
-            }}
-          />
+          <React.Suspense fallback={<div style={{ height: editorHeight }} role="status">Loading editor…</div>}>
+            <Editor
+              height={editorHeight}
+              language={config.language}
+              value={cell.source || ''}
+              theme={theme === 'light' ? 'vs' : 'vs-dark'}
+              onChange={handleChange}
+              onMount={handleEditorMount}
+              options={{
+                minimap: { enabled: false },
+                scrollBeyondLastLine: false,
+                lineNumbers: 'on',
+                lineNumbersMinChars: 3,
+                glyphMargin: false,
+                folding: true,
+                fontSize: 13,
+                fontFamily: "'JetBrains Mono', 'Menlo', monospace",
+                fontLigatures: true,
+                renderWhitespace: 'none',
+                tabSize: 4,
+                insertSpaces: true,
+                wordWrap: 'on',
+                automaticLayout: true,
+                padding: { top: 8, bottom: 8 },
+                overviewRulerLanes: 0,
+                hideCursorInOverviewRuler: true,
+                overviewRulerBorder: false,
+                scrollbar: {
+                  vertical: 'hidden',
+                  horizontal: 'auto',
+                  verticalScrollbarSize: 0,
+                },
+                contextmenu: true,
+                suggest: { showWords: true },
+                quickSuggestions: true,
+                bracketPairColorization: { enabled: true },
+                guides: { bracketPairs: true, indentation: true },
+                renderLineHighlight: 'line',
+                renderLineHighlightOnlyWhenFocus: true,
+                cursorBlinking: 'smooth',
+                cursorSmoothCaretAnimation: 'on',
+                smoothScrolling: true,
+              }}
+            />
+          </React.Suspense>
         </div>
       )}
       {!collapsed && (
