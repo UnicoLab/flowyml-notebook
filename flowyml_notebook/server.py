@@ -2079,7 +2079,10 @@ class NotebookServer:
 
             snap = json_mod.loads(snapshot_file.read_text())
             self.notebook.load_from_dict(
-                {"metadata": self.notebook.notebook.metadata.to_dict(), "cells": snap.get("cells", [])},
+                {
+                    "metadata": self.notebook.notebook.metadata.to_dict(),
+                    "cells": snap.get("cells", []),
+                },
                 path=self.notebook.file_path,
             )
 
@@ -2464,7 +2467,9 @@ class NotebookServer:
                 },
             ]
 
-            self.notebook.load_from_dict({"metadata": {"name": "FlowyML E2E Demo"}, "cells": demo_cells})
+            self.notebook.load_from_dict(
+                {"metadata": {"name": "FlowyML E2E Demo"}, "cells": demo_cells}
+            )
             return self.notebook.get_state()
 
         @app.get("/api/notebooks")
@@ -3307,7 +3312,10 @@ Dataset profile:
             if snapshot_file.exists():
                 snap = json_mod.loads(snapshot_file.read_text())
                 self.notebook.load_from_dict(
-                    {"metadata": self.notebook.notebook.metadata.to_dict(), "cells": snap.get("cells", [])},
+                    {
+                        "metadata": self.notebook.notebook.metadata.to_dict(),
+                        "cells": snap.get("cells", []),
+                    },
                     path=self.notebook.file_path,
                 )
                 return {

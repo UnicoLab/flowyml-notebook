@@ -469,7 +469,9 @@ class NotebookSession:
             pass
 
         # Check for FlowyML asset types
-        if getattr(result.__class__, "__module__", None) and result.__class__.__module__.startswith("flowyml"):
+        if getattr(result.__class__, "__module__", None) and result.__class__.__module__.startswith(
+            "flowyml"
+        ):
             return CellOutput(
                 output_type="asset",
                 data=repr(result),
