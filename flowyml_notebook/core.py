@@ -576,6 +576,7 @@ class Notebook:
         self.graph = ReactiveGraph()
         self._live_writers: dict[str, str] = {}
         self.file_path = file_path
+        self.workspace = Path(file_path).resolve().parent if file_path else Path.cwd()
         self._connection = None
 
         # Load from file if provided

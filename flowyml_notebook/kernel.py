@@ -62,12 +62,7 @@ class NotebookKernel:
     def __init__(self, notebook: Notebook | None = None):
         self.notebook = notebook or Notebook()
         self.workspace = Path(
-            os.environ.get("FMLN_WORKSPACE_DIR")
-            or (
-                Path(self.notebook.file_path).resolve().parent
-                if self.notebook.file_path
-                else Path.cwd()
-            )
+            os.environ.get("FMLN_WORKSPACE_DIR") or self.notebook.workspace
         ).resolve()
         self._connections: list[Any] = []  # WebSocket connections
         self._executing = False
@@ -287,12 +282,18 @@ class NotebookKernel:
 
     def workspace_path(self, name: str) -> Path:
         """Resolve a file-browser request inside the workspace selected at startup."""
-        path = (self.workspace / name).resolve()
-        if path != self.workspace and not str(path).startswith(
-            str(self.workspace).rstrip(os.sep) + os.sep
-        ):
+        requested = Path(os.path.abspath(self.workspace / name))
+        if not requested.is_relative_to(self.workspace):
             raise ValueError("Choose a path inside the notebook workspace")
-        return path
+        directory = self.workspace
+        for component in requested.relative_to(self.workspace).parts:
+            entry = next((child for child in directory.iterdir() if child.name == component), None)
+            if entry is None:
+                raise FileNotFoundError("Notebook file not found")
+            directory = entry.resolve()
+            if not directory.is_relative_to(self.workspace):
+                raise ValueError("Choose a path inside the notebook workspace")
+        return directory
 
     def load_file(self, name: str) -> str:
         path = self.workspace_path(name)
