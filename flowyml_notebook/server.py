@@ -1696,7 +1696,10 @@ class NotebookServer:
             """List directories and notebook files for the folder picker."""
             import os
 
-            target = path or os.getcwd()
+            try:
+                target = str(self.kernel.workspace_path(path or "."))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             try:
                 target = os.path.expanduser(target)
                 entries = []
@@ -1731,7 +1734,7 @@ class NotebookServer:
                 parent = os.path.dirname(target)
                 return {
                     "current": target,
-                    "parent": parent if parent != target else None,
+                    "parent": parent if Path(target) != self.kernel.workspace else None,
                     "entries": entries,
                 }
             except PermissionError:
@@ -1749,25 +1752,20 @@ class NotebookServer:
                     "error": "Directory not found",
                 }
 
-        @app.post("/api/load-file")
-        async def load_file(data: dict):
-            """Load a notebook from any path (.py or .fml.json)."""
-            path = data.get("path", "")
-            if not path or not os.path.isfile(path):
-                raise HTTPException(404, f"File not found: {path}")
-
-            if path.endswith(".fml.json"):
-                content = Path(path).read_text(encoding="utf-8")
-                nb_data = json.loads(content)
-                self.notebook.load_from_dict(nb_data)
-                self.notebook.file_path = path
-            elif path.endswith((".py", ".ipynb")):
-                self.notebook.load(path)
-            else:
-                raise HTTPException(400, f"Unsupported file format: {path}")
-
+        def open_workspace_notebook(name):
+            try:
+                path = self.kernel.load_file(name)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, str(exc)) from exc
             self._track_recent_file(path, self.notebook.notebook.metadata.name)
             return self.notebook.get_state()
+
+        @app.post("/api/load-file")
+        async def load_file(data: dict):
+            """Load a notebook from the workspace."""
+            return open_workspace_notebook(data.get("path", ""))
 
         @app.get("/api/recent-files")
         async def get_recent_files():
@@ -1777,9 +1775,7 @@ class NotebookServer:
         @app.post("/api/load")
         async def load_notebook(path: str):
             """Load notebook from file."""
-            self.notebook.load(path)
-            self._track_recent_file(path, self.notebook.notebook.metadata.name)
-            return self.notebook.get_state()
+            return open_workspace_notebook(path)
 
         # ===== Smart Import Suggestions =====
 

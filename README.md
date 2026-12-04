@@ -113,6 +113,8 @@ Every DataFrame gets **automatic profiling** — statistics, distributions, corr
 
 ---
 
+The file picker opens notebooks in the directory where you started the server, or alongside the notebook you opened at startup. Set `FMLN_WORKSPACE_DIR` to choose another workspace.
+
 ### 🔄 Reactive DAG Engine
 
 The DAG labels each Python connection with the variable that flows between its cells. If one cell loads `rows`, another updates `rows`, and a third counts them, the count depends on the update. Moving a cell changes which value its readers see.
